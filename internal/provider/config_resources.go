@@ -9,6 +9,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/xiehengjian/terraform-provider-multica/internal/client"
 )
@@ -25,13 +27,21 @@ type configResourceModel struct {
 
 func configResourceSchema(description string) schema.Schema {
 	return schema.Schema{Attributes: map[string]schema.Attribute{
-		"id": schema.StringAttribute{Computed: true},
+		"id": schema.StringAttribute{
+			Computed: true,
+			PlanModifiers: []planmodifier.String{
+				stringplanmodifier.UseStateForUnknown(),
+			},
+		},
 		"config": schema.DynamicAttribute{
 			Required:    true,
 			Description: description,
 		},
 		"content_hash": schema.StringAttribute{
-			Computed:    true,
+			Computed: true,
+			PlanModifiers: []planmodifier.String{
+				stringplanmodifier.UseStateForUnknown(),
+			},
 			Description: "Hash of the declarative configuration and referenced files.",
 		},
 	}}
@@ -644,8 +654,6 @@ func canonicalAutopilotConfig(detail map[string]any) map[string]any {
 }
 
 func setConfigContentHash(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	// A resource imported into state but removed from Git has a null destroy
-	// plan. Do not decode that null object into the config model.
 	if req.Plan.Raw.IsNull() {
 		return
 	}
@@ -659,8 +667,19 @@ func setConfigContentHash(ctx context.Context, req resource.ModifyPlanRequest, r
 		resp.Diagnostics.AddError("Failed to hash declarative configuration", err.Error())
 		return
 	}
-	plan.ContentHash = types.StringValue(hash)
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	if !req.State.Raw.IsNull() {
+		var state configResourceModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if !state.ContentHash.IsNull() && !state.ContentHash.IsUnknown() && state.ContentHash.ValueString() == hash {
+			resp.Plan.Raw = req.State.Raw
+			resp.Plan.Schema = req.State.Schema
+			return
+		}
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("content_hash"), types.StringValue(hash))...)
 }
 
 func configMap(value types.Dynamic) (map[string]any, error) {
